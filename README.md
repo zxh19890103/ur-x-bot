@@ -91,16 +91,6 @@ listens only on `127.0.0.1`. Close the session with authenticated `POST /close`
 after the task; the browser state is saved back to the ignored `state/`
 directory.
 
-To replay the YouTube search flow and save a fresh JSON snapshot and PNG:
-
-```bash
-.venv/bin/python bootstrap/replay_youtube_search.py --account username
-```
-
-This opens a separate visible browser, searches for “Sexy Dance,” scrolls one
-viewport, opens the top visible result, and saves both files in a timestamped
-folder under `artifacts/browser-snapshots/youtube-sexy-dance/`.
-
 ## Process replies to published posts
 
 Use the `x-manage-replies` agent skill in
