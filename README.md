@@ -11,6 +11,10 @@ source .venv/bin/activate
 .venv/bin/python -m playwright install chromium
 ```
 
+The Instagram profile photo workflow uses PySide6 for a native review window.
+Choose Yes to save a photo or Skip to continue; closing the window stops the run.
+Photo previews are loaded into memory before review.
+
 ## Sign in to X
 
 ```bash
@@ -72,24 +76,55 @@ Each artifact still tracks one publication; use a separate draft artifact to
 publish the same content to another account.
 The profile must have at least one visible post for the pre-publication check.
 
-## Inspect X in a persistent browser
+## Inspect a webpage in a browser
 
-For interactive page inspection, start a task-scoped browser session from the
-repository root:
+For interactive page inspection, start a task-scoped browser session from
+the repository root:
 
 ```bash
-.venv/bin/python bootstrap/browser_session.py --account username
+.venv/bin/python bootstrap/browser_session.py --url https://example.com/
 ```
 
-The script opens headed Chromium using the saved account session, verifies the
-active account, and prints a localhost control URL plus a one-time bearer token.
-Use that same endpoint for page snapshots, locator inspection, navigation,
-waits, reloads, screenshots, and browser actions; do not start a fresh browser
-for each probe. After navigation, use `POST /wait` for a page-specific selector
-before taking a snapshot. The control API accepts only X and YouTube URLs and
-listens only on `127.0.0.1`. Close the session with authenticated `POST /close`
-after the task; the browser state is saved back to the ignored `state/`
-directory.
+The generic session opens headed Chromium with a fresh context. Optionally add
+`--session artifacts/_automation/{domain-slug}/state/session.json` to load a
+saved Playwright session; it is not overwritten when the inspector closes.
+Use `--allow-origin https://other.example.com` for each additional approved
+origin. The initial URL's origin is approved automatically.
+
+The process prints a localhost control URL and the path to a private temporary
+bearer-token file. Use the token to authorize requests without displaying or
+logging it. Reuse the session for snapshots, locator inspection, navigation,
+waits, reloads, screenshots, and browser actions; use `POST /wait` for a
+page-specific selector before taking a snapshot. Close it with authenticated
+`POST /close`; the token file is removed on normal shutdown. Snapshots and
+screenshots may contain sensitive data.
+
+Origin checks are **best effort**, not a network security boundary: HTTP
+redirects may reach unapproved origins before detection. The inspector blocks
+initial navigation requests, including frame and popup navigations, to
+unapproved origins and refuses to inspect or act on an unapproved main page,
+but does not restrict subresources. Service workers are disabled in generic
+sessions.
+
+The existing X workflow remains available with
+`.venv/bin/python bootstrap/browser_session.py --account username`. It verifies
+the X account, prints its bearer token as before, and saves the verified
+account's state on shutdown.
+
+## Create a webpage automation
+
+Use the `webpage-automation` skill in
+`.agents/skills/webpage-automation/SKILL.md` to authenticate, author, or run a
+webpage automation. The skill routes to separate auth, author, and run workflows.
+Generated automations are stored in `artifacts/_automation/{domain-slug}/`; shared
+route-specific page objects live in its `pages/` directory. Each workflow has a
+`play_{slug}/` folder containing `run.py`, `steps.md`, and `inputs.yaml`. The shared runtime
+writes each run's outputs to a timestamped directory under
+`_output/`. For domains configured with `auth_required: true`, the runtime loads
+the domain's saved `state/session.json`; the auth workflow describes the
+human-confirmed login process. These session files and raw cookies are
+credentials and must remain private. Authoring requires user-approved play
+steps before live-app inspection and play-script implementation.
 
 ## Process replies to published posts
 

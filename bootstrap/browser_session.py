@@ -4,13 +4,14 @@ import json
 import re
 import secrets
 import sys
+import tempfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import Error as PlaywrightError
-from playwright.sync_api import Page, sync_playwright
+from playwright.sync_api import BrowserContext, Page, Route, sync_playwright
 from playwright.sync_api import expect
 
 
@@ -42,11 +43,82 @@ def validate_x_url(value: str) -> str:
     return value
 
 
+def url_origin(value: str) -> str:
+    if not isinstance(value, str) or any(
+        character.isspace() or ord(character) < 32 or ord(character) == 127
+        for character in value
+    ):
+        raise ValueError("URL must be an absolute HTTP(S) URL without credentials.")
+    try:
+        parsed = urlsplit(value)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        raise ValueError("URL must be an absolute HTTP(S) URL without credentials.") from None
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or "\\" in parsed.netloc
+    ):
+        raise ValueError("URL must be an absolute HTTP(S) URL without credentials.")
+    try:
+        hostname = hostname.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        raise ValueError("URL contains an invalid hostname.") from None
+    if ":" in hostname:
+        hostname = f"[{hostname}]"
+    if port is not None and port != (443 if parsed.scheme == "https" else 80):
+        hostname = f"{hostname}:{port}"
+    return f"{parsed.scheme}://{hostname}"
+
+
+def validate_allowed_origin(value: str) -> str:
+    origin = url_origin(value)
+    parsed = urlsplit(value)
+    if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+        raise ValueError("Approved origins must not include a path, query, or fragment.")
+    return origin
+
+
+def install_navigation_guard(context: BrowserContext, allowed_origins: set[str]) -> None:
+    def guard(route: Route) -> None:
+        if route.request.is_navigation_request():
+            try:
+                allowed = url_origin(route.request.url) in allowed_origins
+            except ValueError:
+                allowed = False
+            if not allowed:
+                route.abort("blockedbyclient")
+                return
+        route.continue_()
+
+    context.route("**/*", guard)
+
+
 class BrowserController:
-    def __init__(self, page: Page) -> None:
+    def __init__(self, page: Page, allowed_origins: set[str] | None = None) -> None:
         self.page = page
+        self.allowed_origins = allowed_origins
+
+    def ensure_allowed(self) -> None:
+        if self.allowed_origins is not None:
+            if url_origin(self.page.url) not in self.allowed_origins:
+                raise ValueError(
+                    "Page left the approved origins; inspection and actions are blocked. "
+                    "HTTP redirects may already have reached an unapproved origin."
+                )
+
+    def validate_url(self, url: str) -> str:
+        if self.allowed_origins is None:
+            return validate_x_url(url)
+        if url_origin(url) not in self.allowed_origins:
+            raise ValueError("URL origin is not approved for this browser session.")
+        return url
 
     def snapshot(self) -> dict[str, Any]:
+        self.ensure_allowed()
         controls = self.page.locator(
             'button, [role="button"], [role="link"], a, [role="textbox"], textarea, input'
         ).evaluate_all(
@@ -73,12 +145,14 @@ class BrowserController:
         }
 
     def inspect(self, selector: str) -> dict[str, Any]:
+        self.ensure_allowed()
         locator = self._locator(selector)
         count = locator.count()
         items = locator.evaluate_all(
             """elements => elements.slice(0, 20).map(element => ({
                 tag: element.tagName.toLowerCase(),
-                text: (element.innerText || element.value || "")
+                text: (element instanceof HTMLInputElement && element.type === "password"
+                    ? "" : (element.innerText || element.value || ""))
                     .replace(/\\s+/g, " ").trim().slice(0, 500),
                 label: element.getAttribute("aria-label"),
                 testid: element.getAttribute("data-testid"),
@@ -91,14 +165,18 @@ class BrowserController:
         return {"selector": selector, "count": count, "items": items}
 
     def navigate(self, url: str) -> dict[str, Any]:
-        self.page.goto(validate_x_url(url), wait_until="domcontentloaded", timeout=90_000)
+        self.page.goto(self.validate_url(url), wait_until="domcontentloaded", timeout=90_000)
+        self.ensure_allowed()
         return {"url": self.page.url, "title": self.page.title()}
 
     def reload(self) -> dict[str, Any]:
+        self.ensure_allowed()
         self.page.reload(wait_until="domcontentloaded", timeout=90_000)
+        self.ensure_allowed()
         return {"url": self.page.url, "title": self.page.title()}
 
     def wait_for(self, selector: str, timeout_ms: int = 15_000) -> dict[str, Any]:
+        self.ensure_allowed()
         if (
             not isinstance(timeout_ms, int)
             or isinstance(timeout_ms, bool)
@@ -109,20 +187,25 @@ class BrowserController:
         return self.inspect(selector)
 
     def click(self, selector: str) -> dict[str, Any]:
+        self.ensure_allowed()
         locator = self._unique_visible(selector)
         if locator.is_disabled():
             raise ValueError("The selected element is disabled.")
         locator.click(timeout=15_000)
+        self.ensure_allowed()
         return {"clicked": selector, "url": self.page.url}
 
     def fill(self, selector: str, text: str) -> dict[str, Any]:
+        self.ensure_allowed()
         if len(text) > MAX_TEXT_CHARS:
             raise ValueError(f"Text must be at most {MAX_TEXT_CHARS} characters.")
         locator = self._unique_visible(selector)
         locator.fill(text, timeout=15_000)
+        self.ensure_allowed()
         return {"filled": selector}
 
     def type_text(self, selector: str, text: str, clear: bool = True) -> dict[str, Any]:
+        self.ensure_allowed()
         if len(text) > MAX_TEXT_CHARS:
             raise ValueError(f"Text must be at most {MAX_TEXT_CHARS} characters.")
         if not isinstance(clear, bool):
@@ -134,15 +217,20 @@ class BrowserController:
             locator.press(f"{modifier}+A")
             locator.press("Backspace")
         self.page.keyboard.insert_text(text)
-        return {"typed": selector, "text": locator.inner_text().strip()}
+        self.ensure_allowed()
+        if self.allowed_origins is None:
+            return {"typed": selector, "text": locator.inner_text().strip()}
+        return {"typed": selector}
 
     def scroll(self, direction: str, distance: int = 700) -> dict[str, Any]:
+        self.ensure_allowed()
         if direction not in {"up", "down"}:
             raise ValueError("Direction must be 'up' or 'down'.")
         if not isinstance(distance, int) or isinstance(distance, bool) or not 50 <= distance <= 2_000:
             raise ValueError("Distance must be between 50 and 2000 pixels.")
         delta = distance if direction == "down" else -distance
         self.page.evaluate("(delta) => window.scrollBy(0, delta)", delta)
+        self.ensure_allowed()
         return {"scrolled": direction, "distance": distance}
 
     def _locator(self, selector: str):
@@ -181,6 +269,7 @@ class BrowserSessionHandler(BaseHTTPRequestHandler):
         parsed = urlsplit(self.path)
         try:
             if parsed.path == "/status":
+                self.server.controller.ensure_allowed()
                 self._send_json(200, {
                     "url": self.server.controller.page.url,
                     "title": self.server.controller.page.title(),
@@ -191,6 +280,7 @@ class BrowserSessionHandler(BaseHTTPRequestHandler):
                 selector = parse_qs(parsed.query).get("selector", [""])[0]
                 self._send_json(200, self.server.controller.inspect(selector))
             elif parsed.path == "/screenshot":
+                self.server.controller.ensure_allowed()
                 self._send_bytes(200, self.server.controller.page.screenshot(), "image/png")
             else:
                 self._send_json(404, {"error": "Unknown endpoint."})
@@ -310,39 +400,117 @@ def account_session(account: str) -> Path:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Start a local, persistent Playwright browser session for X."
+        description="Start a task-scoped local Playwright inspection session."
     )
-    parser.add_argument("--account", required=True, help="X username with a saved session")
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--account", help="X username for the legacy X session")
+    target.add_argument("--url", help="Initial URL for a generic inspection session")
+    parser.add_argument(
+        "--session", type=Path, help="Optional Playwright storage state for --url"
+    )
+    parser.add_argument(
+        "--profile-dir", type=Path, help="Existing persistent Chromium profile for --url"
+    )
+    parser.add_argument(
+        "--allow-origin",
+        action="append",
+        default=[],
+        help="Additional approved origin for --url; may be supplied more than once",
+    )
     parser.add_argument("--port", type=int, default=0, help="Local port (default: choose one)")
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error("--port must be between 0 and 65535.")
+    if args.account and (args.session is not None or args.allow_origin or args.profile_dir):
+        parser.error("--session, --profile-dir and --allow-origin require --url.")
+    if args.session is not None and args.profile_dir is not None:
+        parser.error("--session and --profile-dir cannot be combined.")
+    if args.profile_dir is not None and not args.profile_dir.is_dir():
+        parser.error("The specified profile directory does not exist.")
 
-    session_file = account_session(args.account)
+    session_file: Path | None = None
+    allowed_origins: set[str] | None = None
+    if args.account:
+        session_file = account_session(args.account)
+        initial_url = "https://x.com/home"
+    else:
+        try:
+            allowed_origins = {url_origin(args.url)}
+            allowed_origins.update(validate_allowed_origin(value) for value in args.allow_origin)
+        except ValueError as error:
+            parser.error(str(error))
+        initial_url = args.url
+        if args.session is not None:
+            if not args.session.is_file():
+                parser.error("The specified session file does not exist.")
+            session_file = args.session
+        print(
+            "Warning: origin checks are best effort; HTTP redirects can reach "
+            "unapproved origins before they are detected.",
+            file=sys.stderr,
+            flush=True,
+        )
+
     playwright = sync_playwright().start()
     browser = None
     context = None
     account_verified = False
     server = None
+    token_file_path: Path | None = None
     try:
-        browser = playwright.chromium.launch(headless=False)
-        context = browser.new_context(storage_state=str(session_file))
+        if args.profile_dir is not None:
+            context = playwright.chromium.launch_persistent_context(
+                user_data_dir=str(args.profile_dir),
+                headless=False,
+                service_workers="block",
+            )
+        else:
+            browser = playwright.chromium.launch(headless=False)
+        if allowed_origins is None:
+            context = browser.new_context(storage_state=str(session_file))
+        else:
+            try:
+                if context is None:
+                    if session_file is None:
+                        context = browser.new_context(service_workers="block")
+                    else:
+                        context = browser.new_context(
+                            service_workers="block", storage_state=str(session_file)
+                        )
+            except PlaywrightError:
+                raise RuntimeError("Unable to create the requested browser context.") from None
+            install_navigation_guard(context, allowed_origins)
         try:
             page = context.new_page()
-            page.goto("https://x.com/home", wait_until="domcontentloaded", timeout=90_000)
-            account_switcher = page.get_by_test_id("SideNav_AccountSwitcher_Button")
-            expect(
-                account_switcher.get_by_text(
-                    re.compile(rf"^@{re.escape(args.account)}$", re.IGNORECASE)
-                )
-            ).to_be_visible(timeout=30_000)
-            account_verified = True
+            controller = BrowserController(page, allowed_origins)
+            page.goto(initial_url, wait_until="domcontentloaded", timeout=90_000)
+            if args.account:
+                account_switcher = page.get_by_test_id("SideNav_AccountSwitcher_Button")
+                expect(
+                    account_switcher.get_by_text(
+                        re.compile(rf"^@{re.escape(args.account)}$", re.IGNORECASE)
+                    )
+                ).to_be_visible(timeout=30_000)
+                account_verified = True
+            else:
+                controller.ensure_allowed()
 
             token = secrets.token_urlsafe(32)
-            server = BrowserSessionServer(BrowserController(page), token, args.port)
-            print(f"Browser session ready for @{args.account}")
+            server = BrowserSessionServer(controller, token, args.port)
+            if args.account:
+                print(f"Browser session ready for @{args.account}")
+            else:
+                with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", prefix="browser-session-", delete=False
+                ) as token_file:
+                    token_file_path = Path(token_file.name)
+                    token_file.write(token)
+                print("Browser session ready")
             print(f"control_url=http://127.0.0.1:{server.server_port}")
-            print(f"authorization=Bearer {token}")
+            if token_file_path is not None:
+                print(f"token_file={token_file_path}")
+            else:
+                print(f"authorization=Bearer {token}")
             print("Use the same control URL until /close or Ctrl+C.")
             sys.stdout.flush()
 
@@ -355,8 +523,14 @@ def main() -> None:
                 if account_verified and context is not None:
                     context.storage_state(path=str(session_file))
             finally:
-                if browser is not None:
-                    browser.close()
+                try:
+                    if args.profile_dir is not None and context is not None:
+                        context.close()
+                    elif browser is not None:
+                        browser.close()
+                finally:
+                    if token_file_path is not None:
+                        token_file_path.unlink(missing_ok=True)
     finally:
         playwright.stop()
 
